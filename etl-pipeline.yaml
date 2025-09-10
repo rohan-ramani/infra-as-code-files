@@ -149,6 +149,7 @@ Resources:
           import boto3
           import csv
           import io
+          import os
           from datetime import datetime
           import uuid
           import logging
