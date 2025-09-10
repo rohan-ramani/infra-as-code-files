@@ -1,0 +1,34 @@
+# 📘 Analytics Data Warehouse with Redshift Spectrum – CloudFormation Template
+
+This repo sets up a **Redshift cluster with Spectrum** to query data stored directly in S3.
+
+---
+
+## 📋 Overview
+The architecture provisions:
+1. **Amazon Redshift cluster**.  
+2. **External schema via Spectrum** to query S3 data.  
+3. **Glue Catalog integration** for metadata.  
+4. **IAM roles** for Redshift access to S3 and Glue.  
+
+Great for **hybrid workloads** combining structured warehouse and unstructured S3 data.
+
+---
+
+## 🛠️ Architecture & Resources
+
+- **Amazon Redshift Cluster**.  
+- **Redshift Spectrum External Schema**.  
+- **AWS Glue Catalog** for schema mapping.  
+- **IAM Role** for Redshift → S3.  
+
+---
+
+## ✅ To-Do
+- [ ] **AWS::Redshift::Cluster**  
+- [ ] **AWS::IAM::Role** (for Spectrum access)  
+- [ ] **AWS::Glue::Database**  
+
+---
+
+## 🗂️ File Structure
