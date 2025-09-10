@@ -1,0 +1,356 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'ETL Pipeline CloudFormation Template - S3 to DynamoDB data processing with Lambda'
+
+Parameters:
+  StackName:
+    Type: String
+    Default: 'etl-pipeline'
+    Description: 'Name prefix for all resources'
+  
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 3008
+    Description: 'Memory size for Lambda function in MB'
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 900
+    Description: 'Timeout for Lambda function in seconds'
+  
+  LambdaConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 100
+    Description: 'Reserved concurrency for Lambda function'
+  
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: 'CloudWatch log retention period in days'
+
+Resources:
+  ETLSourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${StackName}-source-bucket-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ETLLambdaFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .csv
+                  - Name: suffix
+                    Value: .json
+
+  ETLLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-lambda-execution-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ETLLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "${ETLSourceBucket}/*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt ETLDynamoDBTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ETLProcessingQueue.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*"
+
+  ETLLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${StackName}-etl-processor"
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ETLLambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import csv
+          import uuid
+          import os
+          from io import StringIO
+          from datetime import datetime
+          from urllib.parse import unquote_plus
+
+          dynamodb = boto3.resource('dynamodb')
+          s3_client = boto3.client('s3')
+          sqs_client = boto3.client('sqs')
+
+          def lambda_handler(event, context):
+              try:
+                  for record in event['Records']:
+                      bucket = record['s3']['bucket']['name']
+                      key = unquote_plus(record['s3']['object']['key'])
+                      
+                      print(f"Processing file: {key} from bucket: {bucket}")
+                      
+                      response = s3_client.get_object(Bucket=bucket, Key=key)
+                      content = response['Body'].read().decode('utf-8')
+                      
+                      if key.endswith('.csv'):
+                          process_csv_data(content, key)
+                      elif key.endswith('.json'):
+                          process_json_data(content, key)
+                      else:
+                          print(f"Unsupported file type: {key}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps('ETL processing completed successfully')
+                  }
+              
+              except Exception as e:
+                  print(f"Error processing ETL: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps(f'ETL processing failed: {str(e)}')
+                  }
+
+          def process_csv_data(content, source_file):
+              table = dynamodb.Table(os.environ['DYNAMODB_TABLE'])
+              csv_reader = csv.DictReader(StringIO(content))
+              
+              with table.batch_writer() as batch:
+                  for row in csv_reader:
+                      item = {
+                          'id': str(uuid.uuid4()),
+                          'source_file': source_file,
+                          'processed_at': datetime.utcnow().isoformat(),
+                          'data': row
+                      }
+                      batch.put_item(Item=item)
+
+          def process_json_data(content, source_file):
+              table = dynamodb.Table(os.environ['DYNAMODB_TABLE'])
+              data = json.loads(content)
+              
+              if isinstance(data, list):
+                  with table.batch_writer() as batch:
+                      for item_data in data:
+                          item = {
+                              'id': str(uuid.uuid4()),
+                              'source_file': source_file,
+                              'processed_at': datetime.utcnow().isoformat(),
+                              'data': item_data
+                          }
+                          batch.put_item(Item=item)
+              else:
+                  table.put_item(Item={
+                      'id': str(uuid.uuid4()),
+                      'source_file': source_file,
+                      'processed_at': datetime.utcnow().isoformat(),
+                      'data': data
+                  })
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      ReservedConcurrencyLimit: !Ref LambdaConcurrency
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref ETLDynamoDBTable
+          SQS_QUEUE_URL: !Ref ETLProcessingQueue
+      DeadLetterQueue:
+        TargetArn: !GetAtt ETLDeadLetterQueue.Arn
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ETLLambdaFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "${ETLSourceBucket}/*"
+
+  ETLDynamoDBTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${StackName}-etl-data"
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: source_file
+          AttributeType: S
+        - AttributeName: processed_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: source-file-index
+          KeySchema:
+            - AttributeName: source_file
+              KeyType: HASH
+            - AttributeName: processed_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  ETLProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${StackName}-etl-processing-queue"
+      VisibilityTimeoutSeconds: 300
+      MessageRetentionPeriod: 1209600
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ETLDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  ETLDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${StackName}-etl-dlq"
+      MessageRetentionPeriod: 1209600
+
+  ETLLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ETLLambdaFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ETLSQSLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/sqs/${StackName}-etl-processing"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ETLLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-lambda-errors"
+      AlarmDescription: "Alarm for Lambda function errors"
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ETLLambdaFunction
+
+  ETLDynamoDBThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-dynamodb-throttles"
+      AlarmDescription: "Alarm for DynamoDB throttling events"
+      MetricName: ThrottledRequests
+      Namespace: AWS/DynamoDB
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: TableName
+          Value: !Ref ETLDynamoDBTable
+
+Outputs:
+  ETLSourceBucketName:
+    Description: "Name of the S3 source bucket"
+    Value: !Ref ETLSourceBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-source-bucket-name"
+
+  ETLSourceBucketArn:
+    Description: "ARN of the S3 source bucket"
+    Value: !GetAtt ETLSourceBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-source-bucket-arn"
+
+  ETLLambdaFunctionArn:
+    Description: "ARN of the ETL Lambda function"
+    Value: !GetAtt ETLLambdaFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-lambda-function-arn"
+
+  ETLLambdaFunctionName:
+    Description: "Name of the ETL Lambda function"
+    Value: !Ref ETLLambdaFunction
+    Export:
+      Name: !Sub "${AWS::StackName}-lambda-function-name"
+
+  ETLDynamoDBTableName:
+    Description: "Name of the DynamoDB table"
+    Value: !Ref ETLDynamoDBTable
+    Export:
+      Name: !Sub "${AWS::StackName}-dynamodb-table-name"
+
+  ETLDynamoDBTableArn:
+    Description: "ARN of the DynamoDB table"
+    Value: !GetAtt ETLDynamoDBTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-dynamodb-table-arn"
+
+  ETLProcessingQueueUrl:
+    Description: "URL of the SQS processing queue"
+    Value: !Ref ETLProcessingQueue
+    Export:
+      Name: !Sub "${AWS::StackName}-sqs-queue-url"
+
+  ETLProcessingQueueArn:
+    Description: "ARN of the SQS processing queue"
+    Value: !GetAtt ETLProcessingQueue.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-sqs-queue-arn"
+
+  ETLDeadLetterQueueUrl:
+    Description: "URL of the SQS dead letter queue"
+    Value: !Ref ETLDeadLetterQueue
+    Export:
+      Name: !Sub "${AWS::StackName}-dlq-url"
+
+  ETLLambdaLogGroupName:
+    Description: "Name of the Lambda CloudWatch log group"
+    Value: !Ref ETLLambdaLogGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-lambda-log-group"
